@@ -29,7 +29,10 @@ CudaEvent::CudaEvent(EventFlag flags) {
 
 CudaEvent::~CudaEvent() {
   if (event_ != nullptr) {
-    CUDA_CHECK(cudaEventDestroy(event_));
+    const cudaError_t err = cudaEventDestroy(event_);
+    if (err != cudaSuccess && err != cudaErrorCudartUnloading) {
+      CUDA_CHECK(err);
+    }
   }
 }
 

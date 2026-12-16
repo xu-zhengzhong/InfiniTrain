@@ -5,6 +5,7 @@
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/tensor.h"
 
@@ -35,6 +36,26 @@ TEST_P(EmptyKernelTest, ReductionReadsColumns) {
   auto bf = std::make_shared<Tensor>(x->To(DataType::kBFLOAT16));
   EXPECT_DEATH(bf->Sum(1), "kFLOAT32");
   EXPECT_DEATH(bf->Neg(), "kFLOAT32");
+}
+TEST_P(EmptyKernelTest, LayerNormEmptyEmbedDimProducesFiniteStats) {
+  auto x = std::make_shared<Tensor>(std::vector<int64_t>{2, 3, 0},
+                                    DataType::kFLOAT32, GetDevice(), true);
+  auto w = std::make_shared<Tensor>(std::vector<int64_t>{4}, DataType::kFLOAT32,
+                                    GetDevice(), true);
+  auto b = std::make_shared<Tensor>(std::vector<int64_t>{4}, DataType::kFLOAT32,
+                                    GetDevice(), true);
+  w->Fill(1.0f);
+  b->Fill(0.0f);
+  auto outputs = std::make_shared<autograd::LayerNorm>(1e-5f)->Apply({x, w, b});
+  ASSERT_EQ(outputs.size(), 3U);
+  EXPECT_EQ(outputs[0]->NumElements(), 0U);
+  ExpectTensorFloatEqual(outputs[1], 0.0f);
+  ExpectTensorFloatEqual(outputs[2], 0.0f);
+  outputs[0]->Backward(outputs[0]->Detach());
+  ASSERT_TRUE(x->grad());
+  EXPECT_EQ(x->grad()->NumElements(), 0U);
+  ExpectTensorFloatEqual(w->grad(), 0.0f);
+  ExpectTensorFloatEqual(b->grad(), 0.0f);
 }
 INFINI_TRAIN_REGISTER_TEST(EmptyKernelTest);
 }  // namespace

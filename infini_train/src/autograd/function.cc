@@ -300,8 +300,14 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
 
 // Only count incoming edges reachable from this backward root. In
 // particular a discarded Split output must never block gradient propagation.
-void Function::PrepareBackward() {
+void Function::PrepareBackward() { PrepareBackwardGraph(nullptr); }
+
+void Function::PrepareBackwardGraph(
+    std::vector<std::weak_ptr<Function>> *visited) {
   std::vector<Function *> pending{this};
+  if (visited) {
+    visited->push_back(weak_from_this());
+  }
   dependencies_number_ = 1;
   while (!pending.empty()) {
     auto *fn = pending.back();
@@ -312,10 +318,47 @@ void Function::PrepareBackward() {
         << "Cannot run backward through a released graph (" << fn->type()
         << ")";
     for (const auto &[next, index] : fn->next_functions_) {
-      if (next && next->dependencies_number_++ == 0)
+      if (next && next->dependencies_number_++ == 0) {
+        if (visited) {
+          visited->push_back(next);
+        }
         pending.push_back(next.get());
+      }
     }
   }
+}
+
+void Function::ExecuteBackward(std::shared_ptr<Tensor> grad_output,
+                               int grad_output_idx) {
+  std::vector<std::weak_ptr<Function>> visited;
+  // Track reachable nodes via weak_ptrs so finished nodes still drop
+  // immediately on the normal path, while an exception mid-backward resets all
+  // surviving nodes (especially persistent leaf AccumulateGrad instances).
+  struct CleanupGuard {
+    std::vector<std::weak_ptr<Function>> &nodes;
+    bool completed = false;
+    ~CleanupGuard() {
+      if (completed) {
+        return;
+      }
+      for (const auto &weak : nodes) {
+        if (auto fn = weak.lock()) {
+          fn->dependencies_number_ = 0;
+          fn->dependencies_reached_ = 0;
+          if (dynamic_cast<AccumulateGrad *>(fn.get())) {
+            fn->grad_outputs_.clear();
+          } else {
+            std::fill(fn->grad_outputs_.begin(), fn->grad_outputs_.end(),
+                      nullptr);
+          }
+        }
+      }
+    }
+  } guard{visited};
+
+  PrepareBackwardGraph(&visited);
+  BackwardPartial(std::move(grad_output), grad_output_idx);
+  guard.completed = true;
 }
 
 void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,

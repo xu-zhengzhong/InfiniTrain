@@ -116,6 +116,7 @@ class Function : public std::enable_shared_from_this<Function> {
   virtual void BackwardPartial(std::shared_ptr<Tensor> grad_output, int idx);
 
   void PrepareBackward();
+  void ExecuteBackward(std::shared_ptr<Tensor> grad_output, int idx);
 
   std::shared_ptr<infini_train::HookHandle> RegisterForwardPreHook(
       FunctionPreHook hook);
@@ -132,6 +133,7 @@ class Function : public std::enable_shared_from_this<Function> {
   FunctionCtx ctx_;
 
  private:
+  void PrepareBackwardGraph(std::vector<std::weak_ptr<Function>> *visited);
   std::vector<std::shared_ptr<Tensor>> RunBackward();
 
   std::vector<std::pair<std::shared_ptr<Function>, int>> next_functions_;

@@ -289,11 +289,19 @@ void CudaGuardImpl::MallocAsync(void **dev_ptr, size_t size, Stream *stream) {
   CUDA_CHECK(cudaMallocAsync(dev_ptr, size, cuda_stream));
 }
 
-void CudaGuardImpl::Free(void *dev_ptr) { CUDA_CHECK(cudaFree(dev_ptr)); }
+void CudaGuardImpl::Free(void *dev_ptr) {
+  const cudaError_t err = cudaFree(dev_ptr);
+  if (err != cudaSuccess && err != cudaErrorCudartUnloading) {
+    CUDA_CHECK(err);
+  }
+}
 
 void CudaGuardImpl::FreeAsync(void *dev_ptr, Stream *stream) {
   auto cuda_stream = GetCudaStream(stream);
-  CUDA_CHECK(cudaFreeAsync(dev_ptr, cuda_stream));
+  const cudaError_t err = cudaFreeAsync(dev_ptr, cuda_stream);
+  if (err != cudaSuccess && err != cudaErrorCudartUnloading) {
+    CUDA_CHECK(err);
+  }
 }
 
 void CudaGuardImpl::Memcpy(void *dst, const void *src, size_t count,

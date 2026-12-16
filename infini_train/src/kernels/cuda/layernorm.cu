@@ -122,6 +122,11 @@ LayerNormForward(const std::shared_ptr<Tensor> &input,
   if (num_blocks == 0) {
     return {output, mean, rstd};
   }
+  if (embed_dim == 0) {
+    mean->Fill(0.0f);
+    rstd->Fill(0.0f);
+    return {output, mean, rstd};
+  }
 
   auto device = input->GetDevice();
   const auto &cuda_stream =
@@ -144,6 +149,7 @@ LayerNormForward(const std::shared_ptr<Tensor> &input,
                   static_cast<float *>(mean->DataPtr()),
                   static_cast<float *>(rstd->DataPtr()),
                   static_cast<T *>(output->DataPtr()), eps, embed_dim);
+          CUDA_CHECK(cudaGetLastError());
         };
         if (input->IsContiguous() && weight->IsContiguous() &&
             bias->IsContiguous()) {
@@ -313,11 +319,13 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input,
               <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
                   x, dy, mu, inv_std, MakeIndexedInput<T, Index>(*weight),
                   static_cast<T *>(grad_input->DataPtr()), embed_dim);
+          CUDA_CHECK(cudaGetLastError());
           LayerNormParameterGradKernel<BLOCK_SIZE>
               <<<embed_dim, threads_per_block, 0, cuda_stream>>>(
                   x, dy, mu, inv_std, static_cast<T *>(grad_weight->DataPtr()),
                   static_cast<T *>(grad_bias->DataPtr()), num_tokens,
                   embed_dim);
+          CUDA_CHECK(cudaGetLastError());
         };
         if (input->IsContiguous() && grad_output->IsContiguous() &&
             weight->IsContiguous() && mean->IsContiguous() &&

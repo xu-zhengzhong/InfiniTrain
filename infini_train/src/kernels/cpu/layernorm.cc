@@ -42,6 +42,9 @@ LayerNormForward(const std::shared_ptr<Tensor> &input,
       std::vector<int64_t>{batch_size, max_seqlen}, DataType::kFLOAT32);
   mean->Fill(0.0);
   rstd->Fill(0.0);
+  if (embed_dim == 0) {
+    return {output, mean, rstd};
+  }
 
   for (int b = 0; b < batch_size; ++b) {
     for (int t = 0; t < max_seqlen; ++t) {
@@ -110,6 +113,9 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input,
   grad_input->Fill(0.0);
   grad_weight->Fill(0.0);
   grad_bias->Fill(0.0);
+  if (embed_dim == 0) {
+    return {grad_input, grad_weight, grad_bias};
+  }
 
   for (int b = 0; b < batch_size; ++b) {
     for (int t = 0; t < max_seqlen; ++t) {

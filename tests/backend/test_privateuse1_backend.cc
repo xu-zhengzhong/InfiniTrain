@@ -26,6 +26,7 @@ namespace infini_train::test {
 namespace {
 
 int g_fake_runtime_initialize_count = 0;
+size_t g_fake_memcpy_async_count = 0;
 
 class FakeStream final : public core::Stream {};
 class FakeEvent final : public core::Event {};
@@ -122,6 +123,7 @@ class FakePrivateUse1GuardImpl final : public core::DeviceGuardImpl {
 
   void MemcpyAsync(void *dst, const void *src, size_t count,
                    core::MemcpyKind kind, core::Stream *) override {
+    ++g_fake_memcpy_async_count;
     Memcpy(dst, src, count, kind);
   }
 
@@ -248,6 +250,73 @@ TEST(PrivateUse1BackendTest, RegistersRuntimeMetadataAndBasicKernels) {
   const auto *values = static_cast<const float *>(packed->DataPtr());
   EXPECT_FLOAT_EQ(values[2], 5.0F);
   EXPECT_FLOAT_EQ(values[3], 5.0F);
+}
+
+TEST(PrivateUse1BackendTest,
+     StridedCopyFromWithoutCopyStridedUsesBoundedTransfers) {
+  InitializeFakeBackend();
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  ASSERT_FALSE(
+      Dispatcher::Instance().HasKernel({device.type(), "CopyStrided"}));
+
+  auto base = std::make_shared<Tensor>(std::vector<int64_t>{4, 5, 6},
+                                       DataType::kFLOAT32, device);
+  auto *base_data = static_cast<float *>(base->DataPtr());
+  for (size_t i = 0; i < base->NumElements(); ++i) {
+    base_data[i] = static_cast<float>(i);
+  }
+
+  // Strided source -> contiguous destination: 1 D2H + 1 H2D.
+  g_fake_memcpy_async_count = 0;
+  auto transposed = base->Transpose(0, 2)->Contiguous();
+  EXPECT_EQ(g_fake_memcpy_async_count, 2U);
+  const auto *transposed_data =
+      static_cast<const float *>(transposed->DataPtr());
+  for (int64_t k = 0; k < 6; ++k) {
+    for (int64_t j = 0; j < 5; ++j) {
+      for (int64_t i = 0; i < 4; ++i) {
+        EXPECT_FLOAT_EQ(transposed_data[(k * 5 + j) * 4 + i],
+                        static_cast<float>((i * 5 + j) * 6 + k));
+      }
+    }
+  }
+
+  // Contiguous source -> strided destination: 2 D2H + 1 H2D, preserving gaps.
+  auto patch = std::make_shared<Tensor>(std::vector<int64_t>{4, 2, 6},
+                                        DataType::kFLOAT32, device);
+  patch->Fill(Scalar(-7.0F));
+  auto slice = base->Narrow(1, 1, 2);
+  ASSERT_FALSE(slice->IsContiguous());
+  g_fake_memcpy_async_count = 0;
+  slice->CopyFrom(patch);
+  EXPECT_EQ(g_fake_memcpy_async_count, 3U);
+  for (int64_t i = 0; i < 4; ++i) {
+    for (int64_t j = 0; j < 5; ++j) {
+      for (int64_t k = 0; k < 6; ++k) {
+        const float expected = (j == 1 || j == 2)
+                                   ? -7.0F
+                                   : static_cast<float>((i * 5 + j) * 6 + k);
+        EXPECT_FLOAT_EQ(base_data[(i * 5 + j) * 6 + k], expected);
+      }
+    }
+  }
+
+  // Broadcasted Expand source -> contiguous destination: 1 D2H + 1 H2D.
+  auto row = std::make_shared<Tensor>(std::vector<int64_t>{1, 6},
+                                      DataType::kFLOAT32, device);
+  auto *row_data = static_cast<float *>(row->DataPtr());
+  for (int64_t k = 0; k < 6; ++k) {
+    row_data[k] = static_cast<float>(k + 10);
+  }
+  g_fake_memcpy_async_count = 0;
+  auto expanded = row->Expand({8, 6})->Contiguous();
+  EXPECT_EQ(g_fake_memcpy_async_count, 2U);
+  const auto *expanded_data = static_cast<const float *>(expanded->DataPtr());
+  for (int64_t i = 0; i < 8; ++i) {
+    for (int64_t k = 0; k < 6; ++k) {
+      EXPECT_FLOAT_EQ(expanded_data[i * 6 + k], static_cast<float>(k + 10));
+    }
+  }
 }
 
 }  // namespace

@@ -166,22 +166,33 @@ std::shared_ptr<Tensor> ScaledDotProductAttention(
     const std::shared_ptr<Tensor> &q, const std::shared_ptr<Tensor> &k,
     const std::shared_ptr<Tensor> &v, int64_t num_gqa_groups,
     const std::shared_ptr<Tensor> &mask) {
+  const int64_t B = q->Dims()[0];
   const int64_t num_q_heads = q->Dims()[1];
+  const int64_t T_q = q->Dims()[2];
+  const int64_t D = q->Dims()[3];
+  const int64_t T_kv = k->Dims()[2];
   CHECK_EQ(k->Dims()[1], num_gqa_groups);
   CHECK_EQ(v->Dims()[1], num_gqa_groups);
   CHECK_EQ(num_q_heads % num_gqa_groups, 0);
   const int64_t n_rep = num_q_heads / num_gqa_groups;
-  // TODO(zbl): Replace the materialized GQA repeat with a kernel that consumes
-  //            KV heads directly.
-  auto k_for_attn = RepeatKVHeads(k, n_rep);
-  auto v_for_attn = RepeatKVHeads(v, n_rep);
-  const float scale = static_cast<float>(
-      1.0 / std::sqrt(static_cast<double>(q->Dims().back())));
-  auto scores = q->Matmul(k_for_attn->Transpose(-2, -1)) * scale;
+  const bool grouped_gqa = n_rep > 1;
+  auto q_for_attn =
+      grouped_gqa ? q->Reshape({B, num_gqa_groups, n_rep * T_q, D}) : q;
+  const float scale =
+      static_cast<float>(1.0 / std::sqrt(static_cast<double>(D)));
+  auto scores = q_for_attn->Matmul(k->Transpose(-2, -1));
+  if (grouped_gqa) {
+    scores = scores->View({B, num_q_heads, T_q, T_kv});
+  }
+  scores = scores * scale;
   if (mask) {
     scores = scores->MaskedFill(mask, std::numeric_limits<float>::lowest());
   }
   auto probs = nn::function::Softmax(scores, -1);
-  return probs->Matmul(v_for_attn);
+  auto probs_for_v =
+      grouped_gqa ? probs->Reshape({B, num_gqa_groups, n_rep * T_q, T_kv})
+                  : probs;
+  auto output = probs_for_v->Matmul(v);
+  return grouped_gqa ? output->View({B, num_q_heads, T_q, D}) : output;
 }
 }  // namespace infini_train

@@ -1,10 +1,12 @@
 #include <stdint.h>
 
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autograd/function.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/checkpoint.h"
@@ -100,6 +102,27 @@ TEST_P(UnusedGradTest, SavedDataDetectsRebindingAndMaskWrites) {
   auto masked = x->MaskedFill(mask, 0);
   mask->Detach()->Fill(0.0f);
   EXPECT_DEATH(masked->Backward(x->Detach()), "modified in-place");
+}
+
+TEST_P(UnusedGradTest, ExceptionMidBackwardRestoresLeafAccumulator) {
+  auto x = Leaf(2, 2.0f);
+  auto ones = Leaf(2, 1.0f)->Detach();
+  auto branch_a = x->Pow(2.0f);
+  auto branch_b = x->Pow(3.0f);
+  // Throw on the second branch after branch_a has already delivered one
+  // dependency to x's persistent AccumulateGrad node.
+  auto hook = branch_b->grad_fn()->RegisterBackwardPreHook(
+      [](autograd::Function *, const std::vector<std::shared_ptr<Tensor>> &) {
+        throw std::runtime_error("injected backward failure");
+      });
+  auto loss = branch_a->Add(branch_b);
+  EXPECT_THROW(loss->Backward(ones), std::runtime_error);
+  hook.reset();
+
+  // Subsequent backward passes sharing the same leaf must still run cleanly.
+  x->ZeroGrad(true);
+  x->Pow(2.0f)->Backward(ones);
+  ExpectTensorFloatEqual(x->grad(), 4.0f);
 }
 
 INFINI_TRAIN_REGISTER_TEST(UnusedGradTest);

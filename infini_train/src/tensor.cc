@@ -17,6 +17,7 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "Eigen/Dense"
 #include "glog/logging.h"
@@ -342,18 +343,40 @@ void Tensor::CopyFrom(const Tensor &src) {
       return;
     }
     const size_t width = kDataTypeToSize.at(dtype_);
+    if (dst_dev.IsCPU()) {
+      auto *dst = static_cast<uint8_t *>(DataPtr());
+      auto *source = static_cast<const uint8_t *>(src.DataPtr());
+      for (size_t i = 0; i < NumElements(); ++i) {
+        std::memcpy(dst + width * layout_.OffsetAt(i),
+                    source + width * src.layout_.OffsetAt(i), width);
+      }
+      return;
+    }
+    // Backends without CopyStrided (or rank > kMaxStridedDims) stage only the
+    // active storage spans through host memory so transfers stay O(1) calls
+    // instead of O(NumElements()).
     auto *impl = core::GetDeviceGuardImpl(dst_dev.type());
     auto *stream = impl->GetStream(dst_dev);
-    auto *dst = static_cast<uint8_t *>(DataPtr());
-    auto *source = static_cast<const uint8_t *>(src.DataPtr());
-    for (size_t i = 0; i < NumElements(); ++i) {
-      auto *to = dst + width * layout_.OffsetAt(i);
-      auto *from = source + width * src.layout_.OffsetAt(i);
-      if (dst_dev.IsCPU())
-        std::memcpy(to, from, width);
-      else
-        impl->MemcpyAsync(to, from, width, core::MemcpyKind::kD2D, stream);
+    const size_t src_span_bytes =
+        static_cast<size_t>(src.layout_.Span()) * width;
+    const size_t dst_span_bytes = static_cast<size_t>(layout_.Span()) * width;
+    std::vector<uint8_t> host_src(src_span_bytes);
+    std::vector<uint8_t> host_dst(dst_span_bytes);
+    impl->MemcpyAsync(host_src.data(), src.DataPtr(), src_span_bytes,
+                      core::MemcpyKind::kD2H, stream);
+    if (!IsContiguous()) {
+      // Preserve untouched gaps inside a strided destination's storage span.
+      impl->MemcpyAsync(host_dst.data(), DataPtr(), dst_span_bytes,
+                        core::MemcpyKind::kD2H, stream);
     }
+    WaitForHostCopy(impl, stream);
+    for (size_t i = 0; i < NumElements(); ++i) {
+      std::memcpy(host_dst.data() + width * layout_.OffsetAt(i),
+                  host_src.data() + width * src.layout_.OffsetAt(i), width);
+    }
+    impl->MemcpyAsync(DataPtr(), host_dst.data(), dst_span_bytes,
+                      core::MemcpyKind::kH2D, stream);
+    WaitForHostCopy(impl, stream);
     return;
   }
   if (dst_dev == src_dev) {
@@ -742,8 +765,7 @@ void Tensor::Backward(std::shared_ptr<Tensor> gradient, bool retain_graph,
     root =
         std::const_pointer_cast<Tensor>(shared_from_this())->grad_accumulator();
   }
-  root->PrepareBackward();
-  root->BackwardPartial(std::move(gradient), grad_fn_ ? output_idx_ : 0);
+  root->ExecuteBackward(std::move(gradient), grad_fn_ ? output_idx_ : 0);
 }
 
 std::shared_ptr<autograd::AccumulateGrad> Tensor::grad_accumulator() {

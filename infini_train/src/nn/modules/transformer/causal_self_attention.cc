@@ -235,12 +235,6 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   k = k->Transpose(1, 2);
   v = v->Transpose(1, 2);
 
-  if (!use_context_parallel) {
-    // align n_head in GQA
-    k = RepeatKVHeads(k, n_rep_);
-    v = RepeatKVHeads(v, n_rep_);
-  }
-
   // TODO(zbl): support flash attention later
   // if (flash_) { ... }
 
@@ -250,8 +244,16 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   } else {
     // Keep the non-CP path equivalent to the original attention
     // implementation; the shared helper is only for CP backends.
-    auto att = q->Matmul(k->Transpose(-2, -1)) *
-               (1.0f / std::sqrt(static_cast<float>(D)));
+    // Fold GQA query head groups into the sequence axis so K/V are consumed
+    // directly with affine batch strides instead of RepeatKVHeads copies.
+    const bool grouped_gqa = n_rep_ > 1;
+    auto q_for_attn =
+        grouped_gqa ? q->Reshape({B, KV_local, n_rep_ * T, D}) : q;
+    auto att = q_for_attn->Matmul(k->Transpose(-2, -1));
+    if (grouped_gqa) {
+      att = att->View({B, H_local, T, T});
+    }
+    att = att * (1.0f / std::sqrt(static_cast<float>(D)));
     if (mask) {
       att = att->MaskedFill(mask, std::numeric_limits<float>::lowest());
     } else {
@@ -261,7 +263,12 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
                             -std::numeric_limits<float>::infinity());
     }
     att = nn::function::Softmax(att, -1);
-    y = att->Matmul(v);
+    auto att_for_v =
+        grouped_gqa ? att->Reshape({B, KV_local, n_rep_ * T, T}) : att;
+    y = att_for_v->Matmul(v);
+    if (grouped_gqa) {
+      y = y->View({B, H_local, T, D});
+    }
   }
   // (B, H_local, T, D) -> Transpose(1, 2) -> (B, T, H_local, D) -> (B, T,
   // C_local)
